@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Gesture Launcher</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --card: #1b1e26;
+    --text: #f2f3f5;
+    --muted: #9aa0ab;
+    --accent: #ff3b3b; /* a little YouTube-red wink */
+    --good: #35d07f;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, system-ui, Segoe UI, Roboto, sans-serif;
+  }
+  body {
+    display: flex; flex-direction: column; align-items: center;
+    padding: 16px; padding-top: calc(16px + env(safe-area-inset-top, 0px));
+    padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+    gap: 14px;
+  }
+  h1 { font-size: 1.1rem; margin: 4px 0 0; text-align: center; font-weight: 600; }
+  p.sub { margin: 0; color: var(--muted); font-size: 0.85rem; text-align: center; max-width: 420px; }
+  .stage {
+    position: relative; width: 100%; max-width: 480px; aspect-ratio: 3 / 4;
+    background: #000; border-radius: 16px; overflow: hidden;
+    box-shadow: 0 6px 24px rgba(0,0,0,0.4);
+  }
+  video, canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  video { transform: scaleX(-1); } /* mirror, feels natural */
+  canvas { transform: scaleX(-1); pointer-events: none; }
+  .badge {
+    position: absolute; top: 10px; left: 10px; right: 10px;
+    display: flex; justify-content: space-between; align-items: center;
+    font-size: 0.8rem; color: var(--text);
+  }
+  .pill {
+    background: rgba(0,0,0,0.55); backdrop-filter: blur(4px);
+    padding: 6px 10px; border-radius: 999px;
+  }
+  .ring {
+    position: absolute; bottom: 16px; left: 50%; transform: translateX(-50%);
+    width: 72px; height: 72px; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 1.8rem; background: rgba(0,0,0,0.55);
+    border: 3px solid var(--muted); transition: border-color 0.15s, transform 0.15s;
+  }
+  .ring.active { border-color: var(--good); transform: translateX(-50%) scale(1.08); }
+  button {
+    appearance: none; border: none; cursor: pointer;
+    background: var(--accent); color: white; font-weight: 600;
+    font-size: 1rem; padding: 12px 22px; border-radius: 999px;
+    width: 100%; max-width: 480px;
+  }
+  button:disabled { opacity: 0.5; }
+  .log { font-size: 0.75rem; color: var(--muted); text-align: center; min-height: 1.2em; }
+  .legend {
+    width: 100%; max-width: 480px; display: grid;
+    grid-template-columns: repeat(3, 1fr); gap: 8px;
+  }
+  .legend .item {
+    background: var(--card); border-radius: 10px; padding: 8px 6px;
+    text-align: center; font-size: 0.72rem; color: var(--muted);
+    border: 1px solid transparent;
+  }
+  .legend .item.live { border-color: var(--good); color: var(--text); }
+  .legend .emoji { font-size: 1.3rem; display: block; margin-bottom: 2px; }
+</style>
+</head>
+<body>
+  <h1>Show a gesture, something opens</h1>
+  <p class="sub">Hold any of the gestures below toward the camera for about a second.
+    Works best in good light, hand clearly in frame. Needs camera permission.</p>
+
+  <div class="stage">
+    <video id="video" playsinline muted></video>
+    <canvas id="overlay"></canvas>
+    <div class="badge">
+      <span class="pill" id="gestureLabel">–</span>
+      <span class="pill" id="fps">–</span>
+    </div>
+    <div class="ring" id="ring">🤚</div>
+  </div>
+
+  <button id="startBtn">Start camera</button>
+  <div class="log" id="log"></div>
+
+  <div class="legend" id="legend"></div>
+
+<script type="module">
+  import {
+    GestureRecognizer,
+    FilesetResolver,
+  } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.3.0/vision_bundle.mjs";
+
+  const video = document.getElementById("video");
+  const overlay = document.getElementById("overlay");
+  const ctx = overlay.getContext("2d");
+  const gestureLabel = document.getElementById("gestureLabel");
+  const fpsEl = document.getElementById("fps");
+  const ring = document.getElementById("ring");
+  const startBtn = document.getElementById("startBtn");
+  const logEl = document.getElementById("log");
+
+  const HOLD_MS = 650;         // how long a gesture must be held before it fires
+  const COOLDOWN_MS = 4000;    // don't re-fire the same gesture again immediately after
+  const MIN_CONFIDENCE = 0.6;
+
+  // Every gesture MediaPipe's Gesture Recognizer already knows out of the box, each wired to
+  // something different. A plain https link is the most reliable "open a thing" trigger on
+  // mobile: most browsers hand off youtube.com/instagram.com/etc. links to the installed app
+  // automatically if there is one, and just open the website if not -- works either way.
+  const GESTURE_ACTIONS = {
+    Thumb_Up:    { emoji: "👍", label: "YouTube",   url: "https://www.youtube.com/" },
+    Thumb_Down:  { emoji: "👎", label: "Google",    url: "https://www.google.com/" },
+    Open_Palm:   { emoji: "🖐️", label: "WhatsApp",  url: "https://wa.me/" },
+    Closed_Fist: { emoji: "✊", label: "Maps",      url: "https://maps.google.com/" },
+    Victory:     { emoji: "✌️", label: "Spotify",   url: "https://open.spotify.com/" },
+    Pointing_Up: { emoji: "☝️", label: "Gmail",     url: "https://mail.google.com/" },
+    ILoveYou:    { emoji: "🤟", label: "Instagram", url: "https://www.instagram.com/" },
+  };
+
+  // Standard 21-point MediaPipe Hands skeleton connections, so the overlay draws actual bone
+  // lines (thumb/index/middle/ring/pinky + the palm base), not just floating dots.
+  const HAND_CONNECTIONS = [
+    [0, 1], [1, 2], [2, 3], [3, 4],             // thumb
+    [0, 5], [5, 6], [6, 7], [7, 8],             // index
+    [5, 9], [9, 10], [10, 11], [11, 12],        // middle
+    [9, 13], [13, 14], [14, 15], [15, 16],      // ring
+    [13, 17], [17, 18], [18, 19], [19, 20],     // pinky
+    [0, 17],                                     // palm base
+  ];
+
+  let recognizer = null;
+  let holdGesture = null;
+  let holdStart = null;
+  const lastFireTime = {}; // per-gesture cooldown, so firing one doesn't block the others
+  let lastFrameTime = performance.now();
+
+  function log(msg) { logEl.textContent = msg; }
+
+  function buildLegend() {
+    const legend = document.getElementById("legend");
+    legend.innerHTML = "";
+    for (const [name, a] of Object.entries(GESTURE_ACTIONS)) {
+      const div = document.createElement("div");
+      div.className = "item";
+      div.id = `legend-${name}`;
+      div.innerHTML = `<span class="emoji">${a.emoji}</span>${a.label}`;
+      legend.appendChild(div);
+    }
+  }
+
+  function fireAction(name) {
+    const action = GESTURE_ACTIONS[name];
+    ring.classList.remove("active");
+    log(`${action.emoji} detected -- opening ${action.label}...`);
+    window.location.href = action.url;
+  }
+
+  function drawLandmarks(landmarksList) {
+    ctx.clearRect(0, 0, overlay.width, overlay.height);
+    for (const landmarks of landmarksList) {
+      ctx.strokeStyle = "rgba(53, 208, 127, 0.9)";
+      ctx.lineWidth = 3;
+      for (const [a, b] of HAND_CONNECTIONS) {
+        const p1 = landmarks[a], p2 = landmarks[b];
+        ctx.beginPath();
+        ctx.moveTo(p1.x * overlay.width, p1.y * overlay.height);
+        ctx.lineTo(p2.x * overlay.width, p2.y * overlay.height);
+        ctx.stroke();
+      }
+      ctx.fillStyle = "#ffffff";
+      for (const p of landmarks) {
+        ctx.beginPath();
+        ctx.arc(p.x * overlay.width, p.y * overlay.height, 4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  function handleResult(result, nowMs) {
+    const gestures = result.gestures;
+    let topName = "–", topScore = 0;
+    if (gestures && gestures.length > 0 && gestures[0].length > 0) {
+      topName = gestures[0][0].categoryName;
+      topScore = gestures[0][0].score;
+    }
+    gestureLabel.textContent = topName === "None" || topName === "–"
+      ? "no gesture"
+      : `${topName} (${Math.round(topScore * 100)}%)`;
+
+    if (result.landmarks) drawLandmarks(result.landmarks);
+
+    for (const name of Object.keys(GESTURE_ACTIONS)) {
+      document.getElementById(`legend-${name}`)?.classList.toggle("live", name === topName);
+    }
+
+    const known = Object.prototype.hasOwnProperty.call(GESTURE_ACTIONS, topName);
+    const onCooldown = nowMs - (lastFireTime[topName] || 0) < COOLDOWN_MS;
+    const matching = known && topScore >= MIN_CONFIDENCE && !onCooldown;
+
+    if (matching) {
+      if (holdGesture !== topName) { holdGesture = topName; holdStart = nowMs; }
+      ring.classList.add("active");
+      ring.textContent = GESTURE_ACTIONS[topName].emoji;
+      const heldFor = nowMs - holdStart;
+      if (heldFor >= HOLD_MS) {
+        lastFireTime[topName] = nowMs;
+        holdGesture = null;
+        holdStart = null;
+        fireAction(topName);
+      } else {
+        log(`holding ${GESTURE_ACTIONS[topName].label}... ${Math.round(HOLD_MS - heldFor)}ms`);
+      }
+    } else {
+      holdGesture = null;
+      holdStart = null;
+      ring.classList.remove("active");
+      ring.textContent = "🤚";
+      if (!onCooldown) log("");
+    }
+  }
+
+  function renderLoop() {
+    if (!recognizer || video.readyState < 2) {
+      requestAnimationFrame(renderLoop);
+      return;
+    }
+    const now = performance.now();
+    const result = recognizer.recognizeForVideo(video, now);
+    handleResult(result, now);
+    const dt = now - lastFrameTime;
+    lastFrameTime = now;
+    fpsEl.textContent = `${Math.round(1000 / Math.max(dt, 1))} fps`;
+    requestAnimationFrame(renderLoop);
+  }
+
+  buildLegend();
+
+  startBtn.addEventListener("click", async () => {
+    startBtn.disabled = true;
+    startBtn.textContent = "Starting...";
+    try {
+      const vision = await FilesetResolver.forVisionTasks(
+        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.3.0/wasm"
+      );
+      recognizer = await GestureRecognizer.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath:
+            "https://storage.googleapis.com/mediapipe-tasks/gesture_recognizer/gesture_recognizer.task",
+        },
+        runningMode: "VIDEO",
+        numHands: 1,
+      });
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: "user", width: { ideal: 480 }, height: { ideal: 640 } },
+        audio: false,
+      });
+      video.srcObject = stream;
+      await video.play();
+      overlay.width = video.videoWidth || 480;
+      overlay.height = video.videoHeight || 640;
+
+      startBtn.style.display = "none";
+      log("Camera on. Show a thumbs-up!");
+      renderLoop();
+    } catch (err) {
+      console.error(err);
+      startBtn.disabled = false;
+      startBtn.textContent = "Start camera";
+      log("Could not start: " + (err && err.message ? err.message : err));
+    }
+  });
+</script>
+</body>
+  </html>
+  
