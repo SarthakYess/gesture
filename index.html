@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Thumbs Up -> YouTube</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --card: #1b1e26;
+    --text: #f2f3f5;
+    --muted: #9aa0ab;
+    --accent: #ff3b3b; /* a little YouTube-red wink */
+    --good: #35d07f;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, system-ui, Segoe UI, Roboto, sans-serif;
+  }
+  body {
+    display: flex; flex-direction: column; align-items: center;
+    padding: 16px; padding-top: calc(16px + env(safe-area-inset-top, 0px));
+    padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+    gap: 14px;
+  }
+  h1 { font-size: 1.1rem; margin: 4px 0 0; text-align: center; font-weight: 600; }
+  p.sub { margin: 0; color: var(--muted); font-size: 0.85rem; text-align: center; max-width: 420px; }
+  .stage {
+    position: relative; width: 100%; max-width: 480px; aspect-ratio: 3 / 4;
+    background: #000; border-radius: 16px; overflow: hidden;
+    box-shadow: 0 6px 24px rgba(0,0,0,0.4);
+  }
+  video, canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  video { transform: scaleX(-1); } /* mirror, feels natural */
+  canvas { transform: scaleX(-1); pointer-events: none; }
+  .badge {
+    position: absolute; top: 10px; left: 10px; right: 10px;
+    display: flex; justify-content: space-between; align-items: center;
+    font-size: 0.8rem; color: var(--text);
+  }
+  .pill {
+    background: rgba(0,0,0,0.55); backdrop-filter: blur(4px);
+    padding: 6px 10px; border-radius: 999px;
+  }
+  .ring {
+    position: absolute; bottom: 16px; left: 50%; transform: translateX(-50%);
+    width: 72px; height: 72px; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 1.8rem; background: rgba(0,0,0,0.55);
+    border: 3px solid var(--muted); transition: border-color 0.15s, transform 0.15s;
+  }
+  .ring.active { border-color: var(--good); transform: translateX(-50%) scale(1.08); }
+  button {
+    appearance: none; border: none; cursor: pointer;
+    background: var(--accent); color: white; font-weight: 600;
+    font-size: 1rem; padding: 12px 22px; border-radius: 999px;
+    width: 100%; max-width: 480px;
+  }
+  button:disabled { opacity: 0.5; }
+  .log { font-size: 0.75rem; color: var(--muted); text-align: center; min-height: 1.2em; }
+</style>
+</head>
+<body>
+  <h1>Show a 👍 to open YouTube</h1>
+  <p class="sub">Hold a thumbs-up toward the camera for a second. Works best in good light,
+    hand clearly in frame. Needs camera permission.</p>
+
+  <div class="stage">
+    <video id="video" playsinline muted></video>
+    <canvas id="overlay"></canvas>
+    <div class="badge">
+      <span class="pill" id="gestureLabel">–</span>
+      <span class="pill" id="fps">–</span>
+    </div>
+    <div class="ring" id="ring">👍</div>
+  </div>
+
+  <button id="startBtn">Start camera</button>
+  <div class="log" id="log"></div>
+
+<script type="module">
+  import {
+    GestureRecognizer,
+    FilesetResolver,
+  } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.3.0/vision_bundle.mjs";
+
+  const video = document.getElementById("video");
+  const overlay = document.getElementById("overlay");
+  const ctx = overlay.getContext("2d");
+  const gestureLabel = document.getElementById("gestureLabel");
+  const fpsEl = document.getElementById("fps");
+  const ring = document.getElementById("ring");
+  const startBtn = document.getElementById("startBtn");
+  const logEl = document.getElementById("log");
+
+  const TARGET_GESTURE = "Thumb_Up";   // change to e.g. "Victory" or "Open_Palm" to retarget
+  const HOLD_MS = 650;                  // how long the gesture must be held before it fires
+  const COOLDOWN_MS = 4000;             // don't re-fire immediately after opening YouTube
+  const MIN_CONFIDENCE = 0.6;
+
+  let recognizer = null;
+  let holdStart = null;
+  let lastFireTime = 0;
+  let lastFrameTime = performance.now();
+
+  function log(msg) { logEl.textContent = msg; }
+
+  function openYouTube() {
+    ring.classList.remove("active");
+    log("👍 detected -- opening YouTube...");
+    // A plain youtube.com link is the most compatible trigger: most mobile browsers offer to
+    // hand this off to the installed YouTube app automatically; if not installed, it just opens
+    // the website instead, which is a reasonable fallback either way.
+    window.location.href = "https://www.youtube.com/";
+  }
+
+  function drawLandmarks(landmarksList) {
+    ctx.clearRect(0, 0, overlay.width, overlay.height);
+    for (const landmarks of landmarksList) {
+      ctx.fillStyle = "#35d07f";
+      for (const p of landmarks) {
+        ctx.beginPath();
+        ctx.arc(p.x * overlay.width, p.y * overlay.height, 3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  function handleResult(result, nowMs) {
+    const gestures = result.gestures;
+    let topName = "–", topScore = 0;
+    if (gestures && gestures.length > 0 && gestures[0].length > 0) {
+      topName = gestures[0][0].categoryName;
+      topScore = gestures[0][0].score;
+    }
+    gestureLabel.textContent = topName === "None" || topName === "–"
+      ? "no gesture"
+      : `${topName} (${Math.round(topScore * 100)}%)`;
+
+    if (result.landmarks) drawLandmarks(result.landmarks);
+
+    const matching = topName === TARGET_GESTURE && topScore >= MIN_CONFIDENCE;
+    const inCooldown = nowMs - lastFireTime < COOLDOWN_MS;
+
+    if (matching && !inCooldown) {
+      if (holdStart === null) holdStart = nowMs;
+      ring.classList.add("active");
+      const heldFor = nowMs - holdStart;
+      if (heldFor >= HOLD_MS) {
+        lastFireTime = nowMs;
+        holdStart = null;
+        openYouTube();
+      } else {
+        log(`holding... ${Math.round((HOLD_MS - heldFor))}ms left`);
+      }
+    } else {
+      holdStart = null;
+      ring.classList.remove("active");
+      if (!inCooldown) log("");
+    }
+  }
+
+  function renderLoop() {
+    if (!recognizer || video.readyState < 2) {
+      requestAnimationFrame(renderLoop);
+      return;
+    }
+    const now = performance.now();
+    const result = recognizer.recognizeForVideo(video, now);
+    handleResult(result, now);
+    const dt = now - lastFrameTime;
+    lastFrameTime = now;
+    fpsEl.textContent = `${Math.round(1000 / Math.max(dt, 1))} fps`;
+    requestAnimationFrame(renderLoop);
+  }
+
+  startBtn.addEventListener("click", async () => {
+    startBtn.disabled = true;
+    startBtn.textContent = "Starting...";
+    try {
+      const vision = await FilesetResolver.forVisionTasks(
+        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.3.0/wasm"
+      );
+      recognizer = await GestureRecognizer.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath:
+            "https://storage.googleapis.com/mediapipe-tasks/gesture_recognizer/gesture_recognizer.task",
+        },
+        runningMode: "VIDEO",
+        numHands: 1,
+      });
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: "user", width: { ideal: 480 }, height: { ideal: 640 } },
+        audio: false,
+      });
+      video.srcObject = stream;
+      await video.play();
+      overlay.width = video.videoWidth || 480;
+      overlay.height = video.videoHeight || 640;
+
+      startBtn.style.display = "none";
+      log("Camera on. Show a thumbs-up!");
+      renderLoop();
+    } catch (err) {
+      console.error(err);
+      startBtn.disabled = false;
+      startBtn.textContent = "Start camera";
+      log("Could not start: " + (err && err.message ? err.message : err));
+    }
+  });
+</script>
+</body>
+</html>
